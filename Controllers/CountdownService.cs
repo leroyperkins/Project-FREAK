@@ -1,27 +1,44 @@
 ﻿using System;
 using System.Windows.Threading;
+using Microsoft.Extensions.Configuration;  // For config intervals
 
 namespace Project_FREAK.Controllers
 {
     public class CountdownService : IDisposable
     {
-        private DispatcherTimer _timer; // Timer to manage countdown
-        private int _remainingSeconds; // Remaining seconds in the countdown
-        public event Action<string>? CountdownUpdated; // Event triggered when the countdown is updated
-        public event Action? CountdownFinished; // Event triggered when the countdown finishes
+        private readonly DispatcherTimer _timer;
+        private int _remainingSeconds;
+        public event Action<string>? CountdownUpdated;  // For GUI display 
+        public event Action? CountdownFinished;  // For sequence complete 
 
-        public CountdownService(Dispatcher dispatcher)
+        private readonly IConfiguration _config;
+        private readonly StateMachineController _stateMachine;  // Inject for safety integration
+
+        public CountdownService(Dispatcher dispatcher, IConfiguration config, StateMachineController stateMachine)
         {
-            _timer = new DispatcherTimer(DispatcherPriority.Normal, dispatcher); // Initialize the timer with the specified dispatcher
-            _timer.Tick += Timer_Tick; // Subscribe to the Tick event
+            _config = config;
+            _stateMachine = stateMachine;
+            _timer = new DispatcherTimer(DispatcherPriority.Normal, dispatcher);
+            _timer.Tick += Timer_Tick;
+            InitializeTimer();  // Load from config
         }
 
-        // Initializes the timer interval
-        public void InitializeTimer(TimeSpan interval) => _timer.Interval = interval;
+        // Initializes the timer interval from config (default 1s)
+        public void InitializeTimer()
+        {
+            TimeSpan interval = _config.GetValue<TimeSpan>("Countdown:Interval", TimeSpan.FromSeconds(1));
+            _timer.Interval = interval;
+        }
 
-        // Toggles the countdown timer on or off
+        // Starts/stops countdown relies on FSM state for safety
         public void ToggleCountdown(int seconds)
         {
+            if (_stateMachine.CurrentState != AppState.Armed)
+            {
+                // Safety: Only allow in Armed state
+                return;
+            }
+
             _remainingSeconds = seconds;
             if (_timer.IsEnabled)
             {
@@ -31,23 +48,31 @@ namespace Project_FREAK.Controllers
             {
                 _timer.Start();
             }
-            CountdownUpdated?.Invoke($"00:{_remainingSeconds}"); // Update the countdown display
+            CountdownUpdated?.Invoke($"00:{_remainingSeconds:D2}");  // Formatted as 00:XX
         }
 
-        // Handles the Tick event of the timer
+        // Handles tick: Decrement, update, check FSM for aborts
         private void Timer_Tick(object? sender, EventArgs e)
         {
-            _remainingSeconds--; // Decrement the remaining seconds
-            CountdownUpdated?.Invoke($"00:{_remainingSeconds}"); // Update the countdown display
+            if (_stateMachine.CurrentState != AppState.Armed)  // Redundancy: Abort if state degraded
+            {
+                _timer.Stop();
+                return;
+            }
 
+            _remainingSeconds--;
+            CountdownUpdated?.Invoke($"00:{_remainingSeconds:D2}");
             if (_remainingSeconds <= 0)
             {
                 _timer.Stop();
-                CountdownFinished?.Invoke(); // Trigger the countdown finished event
+                CountdownFinished?.Invoke();  // trigger "count-command" in FSM
             }
         }
 
-        // Disposes the timer
-        public void Dispose() => _timer.Stop();
+        public void Dispose()
+        {
+            _timer.Stop();
+            _timer.Tick -= Timer_Tick;  // Clean unsubscribe
+        }
     }
 }

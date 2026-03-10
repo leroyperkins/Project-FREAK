@@ -12,6 +12,9 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Configuration;
 
 namespace Project_FREAK.Views
 {
@@ -20,18 +23,22 @@ namespace Project_FREAK.Views
     /// </summary>
     public partial class SensorCheckWindow : Window
     {
+        private LabJackManager _labjackManager;
+
         public SensorCheckWindow()
         {
             InitializeComponent();
+            var app = (App)Application.Current;
+            _labjackManager = app.LabJackManager;
             //begin to subscribe to labjack data updates through action
-            LabJackManager.Instance.DataUpdated += UpdateSensors;
+            _labjackManager.DataUpdated += UpdateSensors;
             //check if a device is connected
             UpdateLabjackStatus();
-
         }
         private void UpdateLabjackStatus()
         {
-            if (LabJackManager.Instance.IsDemo())
+            var app = (App)Application.Current;
+            if (app.SettingsManager.AppliedSettings.DemoModeEnabled)
             {
                 //in demo mode, update UI
                 DemoModeStatus.Text = "❌";
@@ -51,7 +58,6 @@ namespace Project_FREAK.Views
                 PressureTransducerStatus.Foreground = Brushes.LimeGreen;
                 LoadCellStatus.Text = "✔️";
                 LoadCellStatus.Foreground = Brushes.LimeGreen;
-
             }
         }
         private void UpdateSensors(double thrustVoltage, double calibratedThrust, double pressureVoltage, double calibratedPressure)
@@ -62,14 +68,23 @@ namespace Project_FREAK.Views
                 PressureTransducerVoltage.Text = $"Voltage: {pressureVoltage:F2} V";
             });
         }
-
         private void ReconnectButton_Click(object sender, RoutedEventArgs e)
         {
-            LabJackManager.Instance.CloseDevice();
-            _ = LabJackManager.Instance; //create LabJack device handle to reconnect to
+            var app = (App)Application.Current;
+            _labjackManager.DataUpdated -= UpdateSensors; // Unsubscribe to avoid duplicates
+            _labjackManager.Dispose();
+
+            var services = app.Host.Services;
+            var logger = services.GetRequiredService<ILogger<LabJackManager>>();
+            var config = services.GetRequiredService<IConfiguration>();
+            var sensorChecker = services.GetRequiredService<ISensorChecker>();
+            var stateMachineController = services.GetRequiredService<StateMachineController>();
+
+            var newManager = LabJackManager.GetInstance(logger, config, sensorChecker, stateMachineController);
+            app.LabJackManager = newManager;
+            _labjackManager = newManager;
+            _labjackManager.DataUpdated += UpdateSensors;
             UpdateLabjackStatus();
-            LabJackManager.Instance.DataUpdated += UpdateSensors;
-            
         }
     }
 }

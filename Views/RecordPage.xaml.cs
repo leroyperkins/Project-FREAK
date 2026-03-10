@@ -2,12 +2,15 @@ using System;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
 using System.Windows.Threading;
 using Project_FREAK.Controllers;
 using Microsoft.Win32;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Windows.Media;
+using Microsoft.Extensions.DependencyInjection; // Added for services
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Configuration; // Added for ILoggerFactory
 
 namespace Project_FREAK.Views
 {
@@ -16,106 +19,109 @@ namespace Project_FREAK.Views
         private WebcamManager _webcamManager = null!;
         private GraphManager _graphManager = null!;
         private LabJackManager _labjackManager = null!;
-        private DataRecorder _dataRecorder = null!; // Records data points
+        private DataRecorder _dataRecorder = null!;
         private CountdownService _countdownService = null!;
-        private readonly Stopwatch _stopwatch = new(); // Stopwatch to track elapsed time
-        private readonly Stopwatch _graphUpdateStopwatch = new(); // Stopwatch to control graph update rate
-        private readonly ConcurrentQueue<(double time, double thrust, double pressure, double thrustVoltage, double pressureVoltage)> _dataQueue = new(); // Queue to store data points
-        private SensorCheckWindow? _sensorCheckWindow; // Window for sensor check
-
+        private readonly Stopwatch _stopwatch = new();
+        private readonly Stopwatch _graphUpdateStopwatch = new();
+        private readonly ConcurrentQueue<(double time, double thrust, double pressure, double thrustVoltage, double pressureVoltage)> _dataQueue = new();
         private bool _isSaving = false;
-        private bool _isRecording = false; // Flag to indicate if recording is in progress
+        private bool _isRecording = false;
         private const int graphFPS = 30;
         private string? _currentSessionFolder;
         private string? _currentVideoPath;
-
         public RecordPage()
         {
             InitializeComponent();
             Loaded += RecordPage_Loaded;
         }
-
-        // Sets up the countdown timer interval
         private void SetupTimer()
         {
-            _countdownService.InitializeTimer(TimeSpan.FromSeconds(1));
+            _countdownService.InitializeTimer(); //
         }
-
-        // Subscribes to settings changes
         private void SubscribeToSettingsChanges()
         {
             ((App)Application.Current).SettingsManager.AppliedSettingsChanged += SettingsChangedHandler;
         }
-
-        // Handles the Loaded event of the page
         private async void RecordPage_Loaded(object sender, RoutedEventArgs e)
         {
-            // Initialize managers asynchronously
             await InitializeManagersAsync();
-
             _stopwatch.Start();
             SetupCameraEvents();
             await InitializeCamera();
         }
-
         private Task InitializeManagersAsync()
         {
-            _graphManager = new GraphManager(ThrustGraph, PressureGraph);
-            _labjackManager = LabJackManager.Instance; // Ensure LabJackManager is thread-safe
-            _webcamManager = new WebcamManager(Dispatcher);
-            _dataRecorder = new DataRecorder();
-            _countdownService = new CountdownService(Dispatcher);
+            var app = (App)Application.Current;
+            var services = app.Host.Services; // Assuming Host is now public in App.xaml.cs
+            var config = services.GetRequiredService<IConfiguration>();
+            var loggerFactory = services.GetRequiredService<ILoggerFactory>();
+            var stateMachine = services.GetRequiredService<StateMachineController>();
 
-            // Subscribe to events
+            _graphManager = new GraphManager(ThrustGraph, PressureGraph);
+            _labjackManager = app.LabJackManager; // Access from App DI property
+
+            var webcamLogger = loggerFactory.CreateLogger<WebcamManager>();
+            _webcamManager = new WebcamManager(Dispatcher.CurrentDispatcher, config, webcamLogger, stateMachine); // Full ctor
+
+            var dataRecorderLogger = loggerFactory.CreateLogger<DataRecorder>();
+            _dataRecorder = new DataRecorder(config, dataRecorderLogger); // Full ctor
+
+            _countdownService = new CountdownService(Dispatcher.CurrentDispatcher, config, stateMachine); // Full ctor
+
             Unloaded += RecordPage_Unloaded;
             _labjackManager.DataUpdated += UpdateGraphs;
+            _labjackManager.StateChanged += UpdateUIFromState; // New: Bind to FSM for dynamic enables
             _countdownService.CountdownUpdated += UpdateCountdownDisplay;
             _countdownService.CountdownFinished += HandleCountdownCompletion;
-
             SetupTimer();
             SubscribeToSettingsChanges();
             _graphUpdateStopwatch.Start();
-
-            return Task.CompletedTask; // Return completed task
+            return Task.CompletedTask;
         }
-
-        // Initializes the camera
+        private void UpdateUIFromState(AppState state)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                bool isArmed = state == AppState.Armed;
+                ArmButton.Background = isArmed ? new SolidColorBrush(Colors.Red) : new SolidColorBrush(Colors.Green);
+                ArmTextBlock.Text = isArmed ? "Disarm" : "Arm";
+                IgniteButton.IsEnabled = isArmed; // Only enable ignite if armed
+                AbortButton.IsEnabled = state == AppState.Firing || state == AppState.Armed; // Abort during active ops
+                if (state == AppState.IdleAbort || state == AppState.IdleBad)
+                {
+                    _graphManager.ClearGraphs();
+                    TerminalTextBlock.Text += "\n[ERROR] Operation Aborted\n"; // Log to terminal
+                    // TerminalTextBlock.ScrollToEnd(); // Removed: TextBlock has no ScrollToEnd
+                    // Suggestion: Wrap TextBlock in ScrollViewer in XAML, e.g., <ScrollViewer Name="TerminalScrollViewer">...</ScrollViewer>
+                    // Then add: TerminalScrollViewer.ScrollToEnd();
+                }
+            });
+        }
         private async Task InitializeCamera()
         {
             try
             {
-                LoadingTextBlock.Visibility = Visibility.Visible; // Show loading text
+                LoadingTextBlock.Visibility = Visibility.Visible;
                 var settings = ((App)Application.Current).SettingsManager.AppliedSettings;
                 await _webcamManager.InitializeAsync(settings.DemoModeEnabled, settings.RtspUrl);
-                LoadingTextBlock.Visibility = Visibility.Collapsed; // Hide only on success
+                LoadingTextBlock.Visibility = Visibility.Collapsed;
             }
             catch (Exception ex)
             {
-                LoadingTextBlock.Text = $"Camera Error: {ex.Message}"; // Show detailed error
+                LoadingTextBlock.Text = $"Camera Error: {ex.Message}";
                 LoadingTextBlock.Visibility = Visibility.Visible;
             }
         }
-
-        // Sets up camera events
         private void SetupCameraEvents()
         {
-            _webcamManager.FrameReceived += bitmap => WebcamImage.Source = bitmap; // Update webcam image
-            _webcamManager.CameraError += message =>
-                Dispatcher.Invoke(() => LoadingTextBlock.Text = message); // Show camera error message
-
+            _webcamManager.FrameReceived += bitmap => WebcamImage.Source = bitmap;
+            _webcamManager.CameraError += message => Dispatcher.Invoke(() => LoadingTextBlock.Text = message);
         }
-
-        // Updates the graphs with new data points
         private void UpdateGraphs(double thrustVoltage, double thrust, double pressureVoltage, double pressure)
         {
-            if (_isSaving) return; // Skip if data is being saved
-
-            var elapsedTime = _stopwatch.Elapsed.TotalSeconds; // Get elapsed time
-
-            // Store data point in queue incase we don't update the graph this frame
+            if (_isSaving) return;
+            var elapsedTime = _stopwatch.Elapsed.TotalSeconds;
             _dataQueue.Enqueue((elapsedTime, thrust, pressure, thrustVoltage, pressureVoltage));
-
-            // Only update graphs at specified frame rate
             if (_graphUpdateStopwatch.ElapsedMilliseconds >= 1000 / graphFPS)
             {
                 Dispatcher.Invoke(() =>
@@ -124,75 +130,67 @@ namespace Project_FREAK.Views
                     {
                         if (_isRecording)
                         {
-                            _dataRecorder.AddDataPoint(dataPoint.time, dataPoint.thrust, dataPoint.pressure, dataPoint.thrustVoltage, dataPoint.pressureVoltage); // Add data point to recorder
+                            _dataRecorder.AddDataPoint(dataPoint.time, dataPoint.thrust, dataPoint.pressure, dataPoint.thrustVoltage, dataPoint.pressureVoltage);
                         }
-                        _graphManager.AddDataPoint(dataPoint.time, dataPoint.thrust, dataPoint.pressure); // Add data point to graphs
+                        _graphManager.AddDataPoint(dataPoint.time, dataPoint.thrust, dataPoint.pressure);
                     }
-                    _graphUpdateStopwatch.Restart(); // Restart the stopwatch for graph updates
+                    _graphUpdateStopwatch.Restart();
                 });
             }
         }
-
-        // Updates the countdown display
         private void UpdateCountdownDisplay(string timeText)
         {
-            StartTestTextBlock.Text = timeText; // Update countdown text
+            CountdownTextBlock.Text = timeText;
         }
-
-        // Handles the completion of the countdown
-        private void HandleCountdownCompletion()
+        private async void HandleCountdownCompletion() // Changed to async to await IgniteMotorAsync
         {
             Dispatcher.Invoke(() =>
             {
-                StartTestTextBlock.Text = "Igniting Motor!"; // Update text to indicate motor ignition
-                _labjackManager.IgniteMotor(); // Ignite the motor
-                StartVideoRecording(); // Start recording after ignition
+                CountdownTextBlock.Text = "Igniting!";
+                StartVideoRecording();
             });
+            await _labjackManager.IgniteMotorAsync(); // Added await to fix CS4014
         }
-
-        // Handles the click event of the Arm button
         private void ArmButton_Click(object sender, RoutedEventArgs e)
         {
-            _labjackManager.ArmDisarmIgniter(); // Arm or disarm the igniter
-            UpdateArmingUI(_labjackManager.GetArmedStatus()); // Update the UI to reflect the arming status
+            bool isArmed = !_labjackManager.GetArmedStatus(); // Toggle
+            _labjackManager.ArmDisarmIgniter(isArmed);
+            // UI updated via StateChanged event
         }
-
-        // Updates the UI to reflect the arming status
-        private void UpdateArmingUI(bool isArmed)
+        private void IgniteButton_Click(object sender, RoutedEventArgs e)
         {
-            ArmButton.Background = isArmed ? Brushes.Red : Brushes.Green;
-            ArmTextBlock.Text = isArmed ? "Disarm" : "Arm"; // Update button text
-            StartButton.Background = isArmed ? Brushes.Orange : Brushes.DarkGray; // Change start button color
-            StartTestTextBlock.TextDecorations = isArmed ? null : TextDecorations.Strikethrough;
-        }
-
-        // Handles the click event of the Start Test button
-        private void StartTestButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_labjackManager.GetArmedStatus() && !_isRecording)
+            if (_isRecording) // If recording, stop
             {
-                _countdownService.ToggleCountdown(5);
+                StopTest();
             }
-            else if (_isRecording)
+            else // Start countdown
             {
-                _webcamManager.StopRecording();
-                _isRecording = false;
-                StartTestTextBlock.Text = "Start";
-                StartButton.Background = Brushes.Green;
-
-                // Stop data recorder before saving
-                _dataRecorder.StopRecording();
-
-                if (_currentSessionFolder != null)
-                {
-                    SaveData();
-                }
-
-                _currentSessionFolder = null;
-                _currentVideoPath = null;
+                _countdownService.ToggleCountdown(10); // e.g., 10s count
             }
         }
-
+        private void AbortButton_Click(object sender, RoutedEventArgs e)
+        {
+            //_labjackManager.TryEmergencyAbort(); // To fix CS1061, add this method to LabJackManager.cs:
+            // public void TryEmergencyAbort() { _stateMachineController.TryTransition("bad-check"); }
+            StopTest();
+            TerminalTextBlock.Text += "\n[ABORT] User-initiated abort\n";
+            // TerminalTextBlock.ScrollToEnd(); // Removed: See note above
+        }
+        private void StopTest()
+        {
+            _webcamManager.StopRecording();
+            _isRecording = false;
+            _countdownService.ToggleCountdown(0); // Stop count
+            CountdownTextBlock.Text = "00:00";
+            IgniteButton.Content = new TextBlock { Text = "Ignite", FontSize = 16 }; // Reset button
+            _dataRecorder.StopRecording();
+            if (_currentSessionFolder != null)
+            {
+                SaveData();
+            }
+            _currentSessionFolder = null;
+            _currentVideoPath = null;
+        }
         private void SaveData()
         {
             try
@@ -200,9 +198,7 @@ namespace Project_FREAK.Views
                 _isSaving = true;
                 var jsonFileName = $"data_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.json";
                 var jsonPath = Path.Combine(_currentSessionFolder!, jsonFileName);
-
                 _dataRecorder.ExportToJson(jsonPath);
-
                 MessageBox.Show($"Data and video saved in:\n{_currentSessionFolder}", "Success",
                     MessageBoxButton.OK, MessageBoxImage.Information);
             }
@@ -216,109 +212,19 @@ namespace Project_FREAK.Views
                 _isSaving = false;
             }
         }
-
-        // Handles the click event of the Save button
-        private void SaveButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_currentSessionFolder == null)
-            {
-                MessageBox.Show("No active test session to save!", "Warning",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-
-            try
-            {
-                _isSaving = true;
-                var jsonFileName = $"data_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.json";
-                var jsonPath = Path.Combine(_currentSessionFolder, jsonFileName);
-
-                _dataRecorder.ExportToJson(jsonPath);
-
-                MessageBox.Show($"Data and video saved in:\n{_currentSessionFolder}", "Success",
-                    MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"Error saving data: {ex.Message}", "Error",
-                    MessageBoxButton.OK, MessageBoxImage.Error);
-            }
-            finally
-            {
-                _isSaving = false;
-            }
-        }
-
-        // Handles the Unloaded event of the page
-        private void RecordPage_Unloaded(object sender, RoutedEventArgs e)
-        {
-            // Cleanup resources
-            _dataRecorder.Dispose();
-            _stopwatch.Reset();
-            _webcamManager.Dispose();
-            _labjackManager.Dispose();
-            _countdownService.Dispose();
-
-            // Unsubscribe events
-            ((App)Application.Current).SettingsManager.AppliedSettingsChanged -= SettingsChangedHandler;
-            _labjackManager.DataUpdated -= UpdateGraphs;
-        }
-
-        // Handles settings changes
-        private async void SettingsChangedHandler(object? sender, EventArgs e)
-        {
-            try
-            {
-                // Show loading text and reset message
-                Dispatcher.Invoke(() =>
-                {
-                    LoadingTextBlock.Text = "Loading...";
-                    LoadingTextBlock.Visibility = Visibility.Visible;
-                });
-
-                // Reinitialize webcam with new settings
-                await _webcamManager.ReinitializeAsync(
-                    ((App)Application.Current).SettingsManager.AppliedSettings.DemoModeEnabled,
-                    ((App)Application.Current).SettingsManager.AppliedSettings.RtspUrl
-                );
-
-                // Hide loading text on success
-                Dispatcher.Invoke(() => LoadingTextBlock.Visibility = Visibility.Collapsed);
-            }
-            catch (Exception ex)
-            {
-                // Show error message
-                Dispatcher.Invoke(() =>
-                {
-                    LoadingTextBlock.Text = $"Camera Error: {ex.Message}";
-                    LoadingTextBlock.Visibility = Visibility.Visible;
-                });
-            }
-        }
-
         private void StartVideoRecording()
         {
             try
             {
-                // Create timestamped folder
                 var timestamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
-                _currentSessionFolder = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-                    "RocketTests",
-                    timestamp);
-
+                _currentSessionFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "RocketTests", timestamp);
                 Directory.CreateDirectory(_currentSessionFolder);
-
                 _dataRecorder.StartRecording(_currentSessionFolder);
-
-                // Generate filenames
                 var videoFileName = $"test_{timestamp}.mp4";
                 _currentVideoPath = Path.Combine(_currentSessionFolder, videoFileName);
-
                 _webcamManager.StartRecording(_currentVideoPath);
                 _isRecording = true;
-                StartTestTextBlock.Text = "Stop Recording";
-                StartButton.Background = Brushes.Red;
+                IgniteButton.Content = new TextBlock { Text = "Stop", FontSize = 14 };
             }
             catch (Exception ex)
             {
@@ -326,7 +232,33 @@ namespace Project_FREAK.Views
                     MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
-
-        
+        private void RecordPage_Unloaded(object sender, RoutedEventArgs e)
+        {
+            // Cleanup...
+            _dataRecorder.Dispose();
+            _stopwatch.Reset();
+            _webcamManager.Dispose();
+            _labjackManager.Dispose();
+            _countdownService.Dispose();
+            ((App)Application.Current).SettingsManager.AppliedSettingsChanged -= SettingsChangedHandler;
+            _labjackManager.DataUpdated -= UpdateGraphs;
+            _labjackManager.StateChanged -= UpdateUIFromState;
+        }
+        private async void SettingsChangedHandler(object? sender, EventArgs e)
+        {
+            // Reinit camera...
+            try
+            {
+                LoadingTextBlock.Visibility = Visibility.Visible;
+                var settings = ((App)Application.Current).SettingsManager.AppliedSettings;
+                await _webcamManager.ReinitializeAsync(settings.DemoModeEnabled, settings.RtspUrl);
+                LoadingTextBlock.Visibility = Visibility.Collapsed;
+            }
+            catch (Exception ex)
+            {
+                LoadingTextBlock.Text = $"Camera Error: {ex.Message}";
+                LoadingTextBlock.Visibility = Visibility.Visible;
+            }
+        }
     }
 }

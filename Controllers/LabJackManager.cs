@@ -8,159 +8,254 @@ using System.Threading;
 using System.Reflection.Metadata;
 using System.Xml.Linq;
 using System.Windows;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
 
 namespace Project_FREAK.Controllers
 {
     public class LabJackManager : IDisposable
     {
-        private int _handle = -1; // Handle for the LabJack device
-        private bool _isDemo = true; // Indicates if the device is in demo mode
-        private bool _isIgniterArmed = false; // Indicates if the igniter is armed
-        private static LabJackManager _instance = null!; // Singleton instance
-        private bool _isReading; // Indicates if data is being read from the device
-        public event Action<double, double, double, double> DataUpdated = delegate { }; // Event triggered when data is updated
-        private Timer? _returnTimer; // Timer to return DAC0 to zero
-        private LabJackManager()
+        private int _handle = -1; //labjack handler, set to -1 for no connection, will update to + value when connected
+        private bool _isIgniterArmed; //Bool for igniter armed
+        private static LabJackManager? _instance;
+        private bool _isReading;
+        private CancellationTokenSource _cts = new(); //Cancellation tokens for async operations
+        
+        //Use this for raw and scaled values
+        //Readers will enqueue data here
+        //Consumers (GUI and logs) can dequeue without any locking
+        private readonly ConcurrentQueue<(double ThrustVoltage, double CalibratedLoad, double PressureVoltage, double Pressure)> _dataBuffer = new();
+
+        public event Action<double, double, double, double> DataUpdated = delegate { }; //Fire this when new data point(s) are read to have live update
+        public event Action<AppState>? StateChanged;    //Want this for GUI updates, will subscribe to this to know what to change on UI
+
+        
+        private readonly ILogger<LabJackManager> _logger; //Injected via constructor
+        private readonly IConfiguration _config;    //Loads settings from appsettings.json for env var's (sample rate, calibration factors, sensor addresses)
+        private readonly ISensorChecker _sensorChecker; //For referencing validation for various sensors
+        private readonly StateMachineController _stateMachineController;    //State manager
+        private bool _isDemo;
+
+        private LabJackManager(ILogger<LabJackManager> logger, IConfiguration config, ISensorChecker sensorChecker, StateMachineController stateMachineController)
         {
-            InitalizeLabJack(); // Initialize the LabJack device
-            StartReading(); // Start reading data from the device
+            _logger = logger;
+            _config = config;
+            _sensorChecker = sensorChecker;
+            _stateMachineController = stateMachineController;
+            _stateMachineController.StateChanged += state => StateChanged?.Invoke(state);  // Bubble up events
+
+            InitializeLabJack();
+            StartReading();
         }
 
         // Singleton instance property
-        public static LabJackManager Instance => _instance ??= new LabJackManager();
-
-        // Initializes the LabJack device
-        private void InitalizeLabJack()
+        public static LabJackManager GetInstance(ILogger<LabJackManager> logger, IConfiguration config, ISensorChecker sensorChecker, StateMachineController stateMachineController)
         {
+            return _instance ??= new LabJackManager(logger, config, sensorChecker, stateMachineController);
+        }
+
+        private void InitializeLabJack()
+        {
+            var app = (App)Application.Current;
+            _isDemo = app.SettingsManager.AppliedSettings.DemoModeEnabled;  // Check settings early
+
             try
             {
-                LJM.OpenS("ANY", "ANY", "ANY", ref _handle);
-                _isDemo = false;
-                // LabJack T4 configuration
-                // Resolution index = 0 (default)
-                // Settling = 0 (auto)
-                var aNames = new[] { "AIN0_RESOLUTION_INDEX", "AIN5_RESOLUTION_INDEX",
-                                     "AIN0_SETTLING_US", "AIN5_SETTLING_US" };
-                var aValues = new[] { 0.0, 0.0, 0.0, 0.0 };
-                int numFrames = aNames.Length;
-                int errorAddress = -1;
-                LJM.eWriteNames(_handle, numFrames, aNames, aValues, ref errorAddress);
+                if (!_isDemo)
+                {
+                    LJM.OpenS("ANY", "ANY", "ANY", ref _handle);
+                }
+                else
+                {
+                    _handle = 1;  // Fake handle for demo - no real open
+                    _logger.LogInformation("Demo mode: Bypassing hardware for UI rendering.");
+                }
+
+                // Rest of config (resolution/settling) - skip in demo if not needed
+                if (!_isDemo)
+                {
+                    var aNames = new[] { "AIN0_RESOLUTION_INDEX", "AIN5_RESOLUTION_INDEX",
+                                 "AIN0_SETTLING_US", "AIN5_SETTLING_US" };
+                    var aValues = new[] { 0.0, 0.0, 0.0, 0.0 };
+                    int errorAddress = -1;
+                    LJM.eWriteNames(_handle, aNames.Length, aNames, aValues, ref errorAddress);
+                }
+
+                Task.Run(async () =>
+                {
+                    var initialData = await ReadSensorsAsync();
+                    _stateMachineController.TryTransition(initialData != null ? "initial-good" : "initial-bad", initialData);
+                });
             }
-            catch
+            catch (LJM.LJMException ex) when (ex.LJMError == LJM.LJMERROR.NO_DEVICES_FOUND)
             {
-                // Open in demo mode if device not found
-                LJM.OpenS("ANY", "ANY", "LJM_DEMO_MODE", ref _handle);
-                MessageBox.Show("No LabJack device was detected. Please ensure proper connection and network settings, then relaunch. The application will now open in Demo Mode.");
-                _isDemo = true;
+                _isDemo = true;  // Auto-fallback if no device, for easy bypass
+                _handle = 1;  // Fake handle
+                _logger.LogWarning(ex, "No LabJack found - entering demo mode for UI.");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "LabJack init failed.");
+                throw;
             }
         }
 
-        // Returns the handle of the LabJack device
-        public int GetHandle()
-        {
-            return _handle;
-        }
-
-        // Checks if currently running in demo mode
-        public bool IsDemo()
-        {
-            return _isDemo;
-        }
-
-        // Returns the armed status of the igniter
+        //Returns status of armed or not
         public bool GetArmedStatus() => _isIgniterArmed;
 
-        // Arms or disarms the igniter
-        public void ArmDisarmIgniter() => _isIgniterArmed = !_isIgniterArmed;
-
-        // Ignites the motor by writing 5V to the igniter wire
-        public void IgniteMotor()
+        //Takes true or false value (true to arm, false to disarm)
+        public void ArmDisarmIgniter(bool arm)
         {
+            //Set to true
+            _isIgniterArmed = arm;
+
+            //Trigger command, if yes, set to arm, if false, disarm-command
+            string trigger = arm ? "arm-command" : "disarm-command";
+
+            //Tell controller to try to transition to armed state
+            _stateMachineController.TryTransition(trigger);
+
+            //Log info
+            _logger.LogInformation($"Igniter {trigger}: {arm}");
+        }
+
+        //Ignites motor, asynchronous task
+        public async Task IgniteMotorAsync()
+        {
+            //Get data
+            var data = await ReadSensorsAsync();
+
+            //Check for blocks
+            if (!_isIgniterArmed || !_stateMachineController.TryTransition("count-command", data))
+            {
+                _logger.LogWarning("Ignite blocked: Not armed or invalid state/data.");
+                return;
+            }
+
+            //Write 5V to relay for motor ignition
             LJM.eWriteName(_handle, "DAC0", 5.0);
-            // After 2.5 seconds, set DAC0 back to 0V
-            _returnTimer = new Timer(ReturnToZero, null, 2500, Timeout.Infinite);
-        }
-
-        // Returns DAC0 to zero voltage
-        private void ReturnToZero(object? state)
-        {
+            await Task.Delay(2500, _cts.Token); //2.5s timer back to 0 (thank you ryan)
             LJM.eWriteName(_handle, "DAC0", 0.0);
-            _returnTimer?.Dispose();
-            _returnTimer = null;
+    
+            //TODO: Change this implementation
+            _stateMachineController.TryTransition("exit-read");
         }
 
-        // Starts reading data from the LabJack device
+        // Function that handles the starting/stopping of reading data
+        // While the reading flag is set and we do not request cancellation token
+        // 1. Await the data process
+        // 2. Delay our data process by 50ms
         private void StartReading()
         {
             _isReading = true;
-            // Spin up a thread from the thread pool to read data from LabJack
-            Task.Run(() =>
+            Task.Run(async () =>
             {
-                while (_isReading)
+                while (_isReading && !_cts.IsCancellationRequested)
                 {
-                    ReadData();
+                    await ReadAndProcessDataAsync();
+                    await Task.Delay(_config.GetValue<int>("SampleIntervalMs", 50), _cts.Token);
                 }
             });
         }
 
-        // Reads data from the LabJack device
-        private void ReadData()
+        // Function for reading and processing our data
+        private async Task ReadAndProcessDataAsync()
         {
-            if (_handle > 0)
+            var data = await ReadSensorsAsync(); //Wait for data
+            if (data == null) //If bad return
+            {
+                _stateMachineController.TryTransition("bad-check"); //Bad check
+                return;
+            }
+
+            double thrustVoltage = data[0], pressureVoltage = data[1], vExc = data[2]; // Set raw voltages
+
+            double calibrationOffset = _config.GetValue<double>("Calibration:Offset", 1.25); //centers signal
+            double calibrationGain = _config.GetValue<double>("Calibration:Gain", 201); //gain to get our correct scaled voltage
+
+            double loadAdjVoltage = (thrustVoltage - calibrationOffset) / calibrationGain; 
+
+            double calibrationFactor = _config.GetValue<double>("Calibration:Factor", 100387.5);
+            double calibrationBias = _config.GetValue<double>("Calibration:Bias", 3.8069375);
+
+            double calibratedLoad = calibrationFactor * loadAdjVoltage - calibrationBias;
+
+            calibratedLoad *= 9.81; //Final thrust in N
+
+            double pressure = (pressureVoltage - 0.5) * 400; //Linear scaling, subtracting min voltage 0-1600psi (0
+
+            _dataBuffer.Enqueue((thrustVoltage, calibratedLoad, pressureVoltage, pressure));
+
+            var checkData = new[] { calibratedLoad, pressure };
+
+            if (_sensorChecker.PerformGoodCheck(checkData))
+            {
+                _stateMachineController.TryTransition("good-check", checkData);
+                DataUpdated?.Invoke(thrustVoltage, calibratedLoad, pressureVoltage, pressure);
+            }
+            else
+            {
+                _stateMachineController.TryTransition("bad-check");
+                _logger.LogWarning("Bad sensor data; skipping update.");
+            }
+        }
+
+        private async Task<double[]?> ReadSensorsAsync()
+        {
+            if (_isDemo)
+            {
+                // Simple simulation: Static values or basic wave for graphs (efficient, no loops)
+                double time = DateTime.Now.TimeOfDay.TotalSeconds;
+                double simThrustVoltage = 2.5;  // Mid-range for load cell
+                double simPressureVoltage = 2.5;  // Mid-range for transducer
+                double simVExc = 5.0;  // Fixed excitation
+                                       // Optional: Add wave for realism - double simThrustVoltage = 2.5 + Math.Sin(time) * 0.5;
+                return new[] { simThrustVoltage, simPressureVoltage, simVExc };
+            }
+            //Get our sensor addresses from json config 
+            string[] addresses = _config.GetSection("SensorAddresses").Get<string[]>() ?? new[] { "AIN5", "AIN0", "AIN6" };
+
+            //If too many failed attempts, stop, but do at least once
+            for (int attempt = 0; attempt < 2; attempt++)
             {
                 try
                 {
-                    // Read in voltages from their specified input ports (TODO: make this customizable)
-                    double thrustVoltage = 0, pressureVoltage = 0;
-                    LJM.eReadName(_handle, "AIN5", ref thrustVoltage);
-                    LJM.eReadName(_handle, "AIN0", ref pressureVoltage);
-
-                    // Convert voltage to thrust
-                    // Load = RatedLoad *(VAIN- Voffset)/ (gain * Sensitivity * Vexc) in kilos
-                    // Our load cell's sensitivity is 2 mV/V
-                    // Excitation voltage available on Input 6.
-                    double Vexc = 0;
-                    // 1.25 and 201 taken from dip switches active on the LJ-Tick-InAmp. For more info see https://labjack.com/pages/support?doc=/datasheets/accessories/ljtick-inamp-datasheet/
-                    double loadAdjVoltage = (thrustVoltage - 1.25) / 201;
-                    LJM.eReadName(_handle, "AIN6", ref Vexc);
-                    // Use below lines to implement dynamic calibration. For now calibration values will be static
-                    // load = 500 * (loadVoltage - 1.25) / (201 * 2 * Vexc)
-                    // load = 500 * loadAdjVoltage / (2 * 2.5)
-                    double calibratedLoad = 100387.5 * loadAdjVoltage - 3.8069375;
-                    calibratedLoad *= 9.81; // Convert from kg to N
-
-                    // Convert voltage to pressure
-                    // Pressure transducer 0.5 V = 0 PSI, 4.5 V = 1600 PSI, linear scaling. Scaling factor = max pressure / (maxvoltage-minvoltage) ; scaling = 1600 / (4.5-0.5 ) = 400
-                    double pressureAdjustedVoltage = pressureVoltage - 0.5;
-                    double pressure = pressureAdjustedVoltage * 400;
-                    // Invoke action, pass values onto subscribers
-                    DataUpdated?.Invoke(thrustVoltage, calibratedLoad, pressureVoltage, pressure);
+                    //Create new array of values, length of addresses that we set
+                    double[] values = new double[addresses.Length];
+                    int errorAddress = -1;
+                    int err = (int)LJM.eReadNames(_handle, addresses.Length, addresses, values, ref errorAddress); //Make sure we do not return any errors, read from LJM at these addresses
+                    if (err == 0) //if bad read
+                    {
+                        double[] values2 = new double[addresses.Length]; //Create array for values we get back
+                        LJM.eReadNames(_handle, addresses.Length, addresses, values2, ref errorAddress); //Read
+                        if (_sensorChecker.PerformRedundantCheck(values, values2)) //Call sensor check routine
+                            return values; //return if good
+                    }
                 }
-                catch (Exception exception)
+                catch (Exception ex)
                 {
-                    Console.WriteLine($"Error reading values: {exception.Message}");
+                    _logger.LogError(ex, "Sensor read failed (ReadSensorsAsync).");
                 }
+                await Task.Delay(100);
             }
+            return null;
         }
 
-        // Closes the LabJack device
-        public void CloseDevice()
-        {
-            if (_handle > 0)
-            {
-                // Stop reading, and close device
-                _isReading = false;
-                LJM.Close(_handle);
-                _instance = null!;
-                _handle = -1;
-            }
-        }
+
 
         // Disposes the LabJackManager and closes the device
         public void Dispose()
         {
-            CloseDevice();
+            _isReading = false;
+            _cts.Cancel();
+            if (_handle > 0) LJM.Close(_handle);
+            _instance = null;
+            _handle = -1;
+            _cts.Dispose();
+            _logger.LogInformation("LabJack disposed.");
             GC.SuppressFinalize(this);
         }
     }
-    }
+}
+
